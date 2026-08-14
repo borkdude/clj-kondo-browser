@@ -109,20 +109,19 @@
 (def priority {VAR-DEF 0 NS-DEF 1 LOCAL-DEF 2 VAR-USE 3 EXT-USE 3 NS-USE 3
                LOCAL-USE 4 KEYWORD 5})
 
-(defn interner
-  "Table builder. Returns a map of :intern! (key value -> index), :lookup
-  (key -> index or nil) and :table (delay of the interned values)."
-  []
-  (let [idx (atom {})
-        table (atom [])]
-    {:intern! (fn [k v]
-                (or (@idx k)
-                    (let [i (count @table)]
-                      (swap! idx assoc k i)
-                      (swap! table conj v)
-                      i)))
-     :lookup #(@idx %)
-     :table table}))
+(defn table
+  "Numbers the rows of [key row] pairs in order, first key wins. Returns
+  {:idx {key row-number} :rows [row]}. The page addresses a symbol by its row
+  number, and :idx is what turns an analysis element into that number."
+  [pairs]
+  (let [[idx rows]
+        (reduce (fn [[idx rows :as acc] [k row]]
+                  (if (get idx k)
+                    acc
+                    [(assoc! idx k (count rows)) (conj! rows row)]))
+                [(transient {}) (transient [])]
+                pairs)]
+    {:idx (persistent! idx) :rows (persistent! rows)}))
 
 (defn occurrence
   "One clickable range. Nil when clj-kondo reported no position, when the range
@@ -198,83 +197,96 @@
         files (browsable-files an src-index)
         file-idx (into {} (map-indexed (fn [i f] [f i])) files)
         file-lines (into {} (map (fn [f] [f (str/split-lines (:src (src-index f)))])) files)
-        {intern-var! :intern! var-id :lookup vars :table} (interner)
-        {intern-ext! :intern! ext-id :lookup exts :table} (interner)
-        {intern-local! :intern! local-id :lookup locs :table} (interner)
-        {intern-ns! :intern! ns-id :lookup nss :table} (interner)
-        {intern-kw! :intern! kw-id :lookup kws :table} (interner)]
+        ;; A namespace is known from its definition or from anyone requiring it,
+        ;; and only the definition knows the file.
+        {ns-id :idx nss :rows}
+        (table (concat (map (fn [{:keys [name filename]}]
+                              [name [(str name) (file-idx filename -1)]])
+                            (by-position namespace-definitions))
+                       (map (fn [{:keys [to]}] [to [(str to) -1]])
+                            (by-position namespace-usages))))
 
-    ;; Tables first: an occurrence carries the id its definition was given, so
-    ;; every definition has to be interned before any usage is resolved.
-    (doseq [{:keys [name filename]} (by-position namespace-definitions)]
-      (intern-ns! name [(str name) (file-idx filename -1)]))
-    (doseq [{:keys [to]} (by-position namespace-usages)]
-      (intern-ns! to [(str to) -1]))
-    (doseq [{:keys [ns name] :as m} (by-position var-definitions)]
-      (intern-var! [ns name] (var-fields file-idx m)))
-    (doseq [{:keys [to name]} (by-position var-usages)]
-      (when-not (var-id [to name])
-        (intern-ext! (str to "/" name) [(str to) (str name)])))
-    (doseq [{:keys [filename id] :as m} (by-position locals)]
-      (intern-local! [filename id] (local-fields file-idx m)))
-    (doseq [m (by-position keywords)]
-      (intern-kw! (keyword-name m) [(keyword-name m) (if (:auto-resolved m) 1 0)]))
+        {var-id :idx vars :rows}
+        (table (map (fn [{:keys [ns name] :as m}]
+                      [[ns name] (var-fields file-idx m)])
+                    (by-position var-definitions)))
 
-    (let [spelled? (fn [{:keys [filename row col end-col]} name]
-                     (let [line (nth (file-lines filename []) (dec row) nil)]
-                       (when (and line (<= end-col (inc (count line))))
-                         (let [text (subs line (dec col) (dec end-col))]
-                           (or (= text (str name))
-                               (str/ends-with? text (str "/" name)))))))
-          ;; A usage produced by macroexpansion is reported at the position of
-          ;; the expanding form, so its range covers text that is not the name.
-          ;; Keeping those would turn a whole call into one misleading link.
-          var-usage (fn [{:keys [to name] :as m}]
-                      (let [id (var-id [to name])
-                            o (if id
-                                (named-occurrence m VAR-USE id)
-                                (named-occurrence m EXT-USE (ext-id (str to "/" name))))]
-                        (when (and o (spelled? o name)) o)))
-          occurrences
-          (concat
-           (keep #(named-occurrence % NS-DEF (ns-id (:name %))) namespace-definitions)
-           (keep #(named-occurrence % NS-USE (ns-id (:to %))) namespace-usages)
-           (keep #(named-occurrence % VAR-DEF (var-id [(:ns %) (:name %)])) var-definitions)
-           (keep var-usage var-usages)
-           (keep #(form-occurrence % LOCAL-DEF (local-id [(:filename %) (:id %)])) locals)
-           (keep #(named-occurrence % LOCAL-USE (local-id [(:filename %) (:id %)])) local-usages)
-           (keep #(form-occurrence % KEYWORD (kw-id (keyword-name %))) keywords))
-          by-file (group-by :filename occurrences)
-          data {:repo (str (fs/file-name root))
-                :files (mapv (fn [f]
-                               (let [{:keys [path dep src]} (src-index f)]
-                                 {:p path
-                                  :d (if dep 1 0)
-                                  :s src
-                                  :o (tuples (by-file f))}))
-                             files)
-                :vars @vars
-                :exts @exts
-                :locals @locs
-                :nss @nss
-                :kws @kws}
-          ;; ASCII-only output: the page carries no charset declaration of its
-          ;; own. "<" is escaped as well so that a "</script>" inside a source
-          ;; file cannot close the data island early.
-          json (str/replace (json/generate-string data {:escape-non-ascii true})
-                            "<" "\\u003c")
-          ;; string/string replace is literal: no regex quoting wanted here
-          html (-> (slurp (fs/file here "index.template.html"))
-                   (str/replace "/*APP_CSS*/" (slurp (fs/file here "app.css")))
-                   (str/replace "/*APP_JS*/" (slurp (fs/file here "app.js")))
-                   (str/replace "\"APP_DATA\"" json))]
-      (fs/create-dirs out-dir)
-      (spit (fs/file out-dir "index.html") html)
-      (println "files" (count files)
-               (str "(" (count (remove #(:dep (src-index %)) files)) " project)")
-               "vars" (count @vars)
-               "locals" (count @locs)
-               "size" (format "%.1fMB" (/ (fs/size (fs/file out-dir "index.html"))
-                                          1048576.0))))))
+        ;; a usage of something no analysed file defines: clojure.core and friends
+        {ext-id :idx exts :rows}
+        (table (keep (fn [{:keys [to name]}]
+                       (when-not (var-id [to name])
+                         [(str to "/" name) [(str to) (str name)]]))
+                     (by-position var-usages)))
+
+        {local-id :idx locs :rows}
+        (table (map (fn [{:keys [filename id] :as m}]
+                      [[filename id] (local-fields file-idx m)])
+                    (by-position locals)))
+
+        {kw-id :idx kws :rows}
+        (table (map (fn [m]
+                      (let [k (keyword-name m)]
+                        [k [k (if (:auto-resolved m) 1 0)]]))
+                    (by-position keywords)))
+
+        spelled? (fn [{:keys [filename row col end-col]} name]
+                   (let [line (nth (file-lines filename []) (dec row) nil)]
+                     (when (and line (<= end-col (inc (count line))))
+                       (let [text (subs line (dec col) (dec end-col))]
+                         (or (= text (str name))
+                             (str/ends-with? text (str "/" name)))))))
+
+        ;; A usage produced by macroexpansion is reported at the position of
+        ;; the expanding form, so its range covers text that is not the name.
+        ;; Keeping those would turn a whole call into one misleading link.
+        var-usage (fn [{:keys [to name] :as m}]
+                    (let [id (var-id [to name])
+                          o (if id
+                              (named-occurrence m VAR-USE id)
+                              (named-occurrence m EXT-USE (ext-id (str to "/" name))))]
+                      (when (and o (spelled? o name)) o)))
+
+        occurrences
+        (concat
+         (keep #(named-occurrence % NS-DEF (ns-id (:name %))) namespace-definitions)
+         (keep #(named-occurrence % NS-USE (ns-id (:to %))) namespace-usages)
+         (keep #(named-occurrence % VAR-DEF (var-id [(:ns %) (:name %)])) var-definitions)
+         (keep var-usage var-usages)
+         (keep #(form-occurrence % LOCAL-DEF (local-id [(:filename %) (:id %)])) locals)
+         (keep #(named-occurrence % LOCAL-USE (local-id [(:filename %) (:id %)])) local-usages)
+         (keep #(form-occurrence % KEYWORD (kw-id (keyword-name %))) keywords))
+
+        by-file (group-by :filename occurrences)
+        data {:repo (str (fs/file-name root))
+              :files (mapv (fn [f]
+                             (let [{:keys [path dep src]} (src-index f)]
+                               {:p path
+                                :d (if dep 1 0)
+                                :s src
+                                :o (tuples (by-file f))}))
+                           files)
+              :vars vars
+              :exts exts
+              :locals locs
+              :nss nss
+              :kws kws}
+        ;; ASCII-only output: the page carries no charset declaration of its
+        ;; own. "<" is escaped as well so that a "</script>" inside a source
+        ;; file cannot close the data island early.
+        json (str/replace (json/generate-string data {:escape-non-ascii true})
+                          "<" "\\u003c")
+        ;; string/string replace is literal: no regex quoting wanted here
+        html (-> (slurp (fs/file here "index.template.html"))
+                 (str/replace "/*APP_CSS*/" (slurp (fs/file here "app.css")))
+                 (str/replace "/*APP_JS*/" (slurp (fs/file here "app.js")))
+                 (str/replace "\"APP_DATA\"" json))]
+    (fs/create-dirs out-dir)
+    (spit (fs/file out-dir "index.html") html)
+    (println "files" (count files)
+             (str "(" (count (remove #(:dep (src-index %)) files)) " project)")
+             "vars" (count vars)
+             "locals" (count locs)
+             "size" (format "%.1fMB" (/ (fs/size (fs/file out-dir "index.html"))
+                                        1048576.0)))))
 
 (-main)
