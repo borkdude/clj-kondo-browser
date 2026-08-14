@@ -10,12 +10,15 @@
 ;; cheshire or clojure.core links to that source instead of dead-ending.
 
 (require '[babashka.fs :as fs]
+         '[babashka.pods :as pods]
          '[babashka.process :refer [shell]]
          '[cheshire.core :as json]
-         '[clojure.edn :as edn]
          '[clojure.string :as str])
 
 (import '[java.util.zip ZipFile])
+
+(pods/load-pod 'clj-kondo/clj-kondo "2026.08.04")
+(require '[pod.borkdude.clj-kondo :as clj-kondo])
 
 (def root (fs/expand-home (or (first *command-line-args*) "~/dev/clj-kondo")))
 (def here (fs/parent (fs/absolutize *file*)))
@@ -31,23 +34,23 @@
     (when-not (zero? exit)
       (binding [*out* *err*] (println "could not get the classpath from deps.edn"))
       (System/exit 1))
-    ;; kept exactly as printed: clj-kondo echoes the entry string back in every
-    ;; :filename it reports, and the source index has to match that key
+    ;; absolute: the pod runs from its own directory, and clj-kondo echoes the
+    ;; entry string back in every :filename it reports
     (->> (str/split (str/trim out) (re-pattern java.io.File/pathSeparator))
          (remove str/blank?)
+         (map #(str (fs/absolutize (fs/path root %))))
          vec)))
 
 (defn analyze [entries]
   (fs/create-dirs (fs/path cache-dir "v1"))
-  (let [{:keys [out err]}
-        (shell {:dir (str root) :out :string :err :string :continue true}
-               "clj-kondo" "--lint" (str/join java.io.File/pathSeparator entries)
-               "--parallel" "--cache-dir" (str cache-dir)
-               "--config" (str "{:output {:analysis {:locals true :arglists true "
-                               ":keywords true} :format :edn}}"))
-        analysis (:analysis (edn/read-string out))]
+  (let [{:keys [analysis]}
+        (clj-kondo/run! {:lint entries
+                         :parallel true
+                         :cache-dir (str cache-dir)
+                         :config {:output {:analysis {:locals true :arglists true
+                                                      :keywords true}}}})]
     (when-not analysis
-      (binding [*out* *err*] (println "clj-kondo produced no analysis:" err))
+      (binding [*out* *err*] (println "clj-kondo produced no analysis"))
       (System/exit 1))
     analysis))
 
@@ -58,15 +61,17 @@
   [entries]
   (reduce-kv
    (fn [acc order entry]
-     (let [dir (fs/absolutize (fs/path root entry))]
+     (let [dir (fs/absolutize (fs/path root entry))
+           abs-root (fs/absolutize root)]
        (cond
          (fs/directory? dir)
          (reduce (fn [acc f]
-                   (let [k (str entry "/" (fs/relativize dir f))]
+                   (let [k (str entry "/" (fs/relativize dir f))
+                         rel (str (fs/relativize abs-root f))]
                      (if (get acc k)
                        acc
                        (assoc acc k {:src (slurp (fs/file f))
-                                     :path k
+                                     :path (if (str/starts-with? rel "..") (str f) rel)
                                      :order order
                                      :dep false}))))
                  acc

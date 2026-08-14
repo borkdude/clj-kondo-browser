@@ -1,0 +1,1 @@
+{:linters {:unresolved-var {:exclude [pod.borkdude.clj-kondo]}}}

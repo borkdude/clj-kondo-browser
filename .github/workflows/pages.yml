@@ -32,7 +32,6 @@ jobs:
         with:
           cli: latest
           bb: latest
-          clj-kondo: latest
 
       - run: bb build.clj target-project
 

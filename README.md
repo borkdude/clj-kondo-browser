@@ -11,9 +11,10 @@ not a usage.
 bb build.clj [project-root]
 ```
 
-Defaults to `~/dev/clj-kondo`. Needs `bb`, `clojure` and `clj-kondo` on the
-`PATH`, and a `deps.edn` in the project. Writes `out/index.html`, which needs
-no server: sources, analysis and viewer are in the one file.
+Defaults to `~/dev/clj-kondo`. Needs `bb` and `clojure` on the `PATH`, and a
+`deps.edn` in the project. clj-kondo runs as a pod, so no clj-kondo binary is
+needed. Writes `out/index.html`, which needs no server: sources, analysis and
+viewer are in the one file.
 
 The classpath comes from `clojure -Spath`, so dependencies are included. A call
 to `cheshire.core/generate-string` links into the cheshire source. Project
@@ -56,8 +57,9 @@ change `TARGET_REPO` in the workflow to browse another project.
 
 ## Implementation
 
-`build.clj` runs clj-kondo over every classpath entry with `:analysis {:locals
-true :arglists true :keywords true}`. Each symbol is interned once into a
+`build.clj` loads the clj-kondo pod, pinned in the script, and runs it over
+every classpath entry with `:analysis {:locals true :arglists true :keywords
+true}`. Bump that version to lint with a newer clj-kondo. Each symbol is interned once into a
 table. Each occurrence becomes `[row col end-col kind target]`, where kind is
 one of var def, var use, external var use, local def, local use, namespace def,
 namespace use, keyword.
