@@ -124,15 +124,70 @@
      :lookup #(@idx %)
      :table table}))
 
-(defn drop-overlaps
-  "Occurrences sorted by position; keeps the highest-priority one per range."
-  [os]
-  (->> os
-       (sort-by (fn [[r c _ k]] [r c (priority k)]))
-       (reduce (fn [acc [r c :as o]]
-                 (let [[pr _ pec] (peek acc)]
-                   (if (and pr (= pr r) (< c pec)) acc (conj acc o))))
-               [])))
+(defn occurrence
+  "One clickable range. Nil when clj-kondo reported no position, when the range
+  spans lines, or when the symbol it points at is not in a table. A usage with
+  no position is one no source range points at, such as `deref` behind @."
+  [filename kind target [row col end-col end-row]]
+  (when (and target row col end-col (= row end-row))
+    {:filename filename :row row :col col :end-col end-col
+     :kind kind :target target}))
+
+(defn named-occurrence
+  "Occurrence covering the name of an analysis element."
+  [{:keys [filename name-row name-col name-end-col name-end-row]} kind target]
+  (occurrence filename kind target [name-row name-col name-end-col name-end-row]))
+
+(defn form-occurrence
+  "Occurrence covering a whole analysis element. Locals and keywords carry no
+  separate name position."
+  [{:keys [filename row col end-col end-row]} kind target]
+  (occurrence filename kind target [row col end-col end-row]))
+
+(defn tuples
+  "Occurrences as the page reads them: [row col end-col kind target]. Ranges
+  that overlap keep the highest priority occurrence."
+  [occurrences]
+  (->> occurrences
+       (sort-by (juxt :row :col #(priority (:kind %))))
+       (reduce (fn [acc {:keys [row col] :as o}]
+                 (let [prev (peek acc)]
+                   (if (and prev (= row (:row prev)) (< col (:end-col prev)))
+                     acc
+                     (conj acc o))))
+               [])
+       (mapv (juxt :row :col :end-col :kind :target))))
+
+(defn browsable-files
+  "Analysed files whose source we can show, project first, then classpath
+  order. Jar entries that classpath order shadowed are left out."
+  [analysis src-index]
+  (->> (into #{} (mapcat #(map :filename %)) (vals analysis))
+       (filter src-index)
+       (sort-by (fn [f]
+                  (let [{:keys [dep order path]} (src-index f)]
+                    [(if dep 1 0) order path])))
+       vec))
+
+(defn var-fields [file-idx {:keys [ns name filename name-row name-col
+                                   arglist-strs doc private defined-by]}]
+  [(str ns) (str name) (file-idx filename -1) name-row name-col
+   (some-> arglist-strs vec) doc (if private 1 0) (str defined-by)])
+
+(defn local-fields [file-idx {:keys [filename name row col end-col
+                                     scope-end-row scope-end-col]}]
+  [(file-idx filename -1) row col (str name)
+   (or scope-end-row row) (or scope-end-col end-col)])
+
+(defn keyword-name [{:keys [ns name]}]
+  (if ns (str ns "/" name) (str name)))
+
+(defn by-position
+  "Analysis comes back in the order the files happened to finish, which with
+  :parallel differs per run. Table ids end up in URLs, so fix the order."
+  [elements]
+  (sort-by (juxt :filename #(or (:name-row %) (:row %)) #(or (:name-col %) (:col %)))
+           elements))
 
 (defn -main []
   (let [entries (classpath)
@@ -140,106 +195,69 @@
         an (analyze entries)
         {:keys [namespace-definitions namespace-usages var-definitions
                 var-usages locals local-usages keywords]} an
-        ;; only files whose source we can show: skips jar entries clj-kondo
-        ;; analysed but that classpath order shadowed
-        files (->> (into #{} (mapcat #(map :filename %)) (vals an))
-                   (filter src-index)
-                   ;; project first, then classpath order, so `src` leads and
-                   ;; the dependency tree follows the order deps.edn resolved
-                   (sort-by (fn [f] [(if (:dep (src-index f)) 1 0)
-                                     (:order (src-index f))
-                                     (:path (src-index f))]))
-                   vec)
+        files (browsable-files an src-index)
         file-idx (into {} (map-indexed (fn [i f] [f i])) files)
-        sources (mapv #(:src (src-index %)) files)
-        vt (interner), et (interner), lt (interner), nt (interner), kt (interner)
-        occs (into {} (map (fn [i] [i (atom [])])) (range (count files)))
-        ;; Usages that no source range points at - `deref` behind @, `fn*`
-        ;; behind #() - come back without a row and are dropped here.
-        add! (fn [filename row col end-col kind target]
-               (when-let [a (and row col end-col (occs (file-idx filename)))]
-                 (swap! a conj [row col end-col kind target])))]
+        file-lines (into {} (map (fn [f] [f (str/split-lines (:src (src-index f)))])) files)
+        {intern-var! :intern! var-id :lookup vars :table} (interner)
+        {intern-ext! :intern! ext-id :lookup exts :table} (interner)
+        {intern-local! :intern! local-id :lookup locs :table} (interner)
+        {intern-ns! :intern! ns-id :lookup nss :table} (interner)
+        {intern-kw! :intern! kw-id :lookup kws :table} (interner)]
 
-    (doseq [{:keys [name filename name-row name-col name-end-col name-end-row]}
-            namespace-definitions]
-      (let [id ((:intern! nt) name [(str name) (file-idx filename -1)])]
-        (when (= name-row name-end-row)
-          (add! filename name-row name-col name-end-col NS-DEF id))))
+    ;; Tables first: an occurrence carries the id its definition was given, so
+    ;; every definition has to be interned before any usage is resolved.
+    (doseq [{:keys [name filename]} (by-position namespace-definitions)]
+      (intern-ns! name [(str name) (file-idx filename -1)]))
+    (doseq [{:keys [to]} (by-position namespace-usages)]
+      (intern-ns! to [(str to) -1]))
+    (doseq [{:keys [ns name] :as m} (by-position var-definitions)]
+      (intern-var! [ns name] (var-fields file-idx m)))
+    (doseq [{:keys [to name]} (by-position var-usages)]
+      (when-not (var-id [to name])
+        (intern-ext! (str to "/" name) [(str to) (str name)])))
+    (doseq [{:keys [filename id] :as m} (by-position locals)]
+      (intern-local! [filename id] (local-fields file-idx m)))
+    (doseq [m (by-position keywords)]
+      (intern-kw! (keyword-name m) [(keyword-name m) (if (:auto-resolved m) 1 0)]))
 
-    (doseq [{:keys [to]} namespace-usages]
-      ((:intern! nt) to [(str to) -1]))
-
-    (doseq [{:keys [ns name filename name-row name-col name-end-col name-end-row
-                    arglist-strs doc private defined-by]}
-            var-definitions]
-      (let [id ((:intern! vt) [ns name]
-                [(str ns) (str name) (file-idx filename -1) name-row name-col
-                 (some-> arglist-strs vec) doc (if private 1 0) (str defined-by)])]
-        (when (= name-row name-end-row)
-          (add! filename name-row name-col name-end-col VAR-DEF id))))
-
-    ;; A usage produced by macroexpansion is reported at the position of the
-    ;; expanding form, so its range covers text that is not the name. Those are
-    ;; dropped: they would turn a whole call into one misleading link.
-    (let [file-lines (mapv str/split-lines sources)
-          line-of (fn [filename row]
-                    (when-let [i (file-idx filename)]
-                      (nth (file-lines i) (dec row) nil)))
-          spelled? (fn [filename name row col end-col]
-                     (when-let [line (and row col end-col (line-of filename row))]
-                       (when (<= end-col (inc (count line)))
-                         (let [t (subs line (dec col) (dec end-col))
-                               n (str name)]
-                           (or (= t n) (str/ends-with? t (str "/" n)))))))]
-      (doseq [{:keys [to name filename name-row name-col name-end-col name-end-row]}
-              var-usages]
-        (when (and (= name-row name-end-row)
-                   (spelled? filename name name-row name-col name-end-col))
-          (if-let [id ((:lookup vt) [to name])]
-            (add! filename name-row name-col name-end-col VAR-USE id)
-            (add! filename name-row name-col name-end-col EXT-USE
-                  ((:intern! et) (str to "/" name) [(str to) (str name)]))))))
-
-    (doseq [{:keys [filename id name row col end-col end-row
-                    scope-end-row scope-end-col]} locals]
-      (let [lid ((:intern! lt) [filename id]
-                 [(file-idx filename -1) row col (str name)
-                  (or scope-end-row row) (or scope-end-col end-col)])]
-        (when (= row end-row)
-          (add! filename row col end-col LOCAL-DEF lid))))
-
-    (doseq [{:keys [filename id name-row name-col name-end-col name-end-row]}
-            local-usages]
-      (when (and (= name-row name-end-row) name-col)
-        (when-let [lid ((:lookup lt) [filename id])]
-          (add! filename name-row name-col name-end-col LOCAL-USE lid))))
-
-    (doseq [{:keys [filename row col end-col end-row ns name auto-resolved]}
-            keywords]
-      (when (= row end-row)
-        (let [k (if ns (str ns "/" name) (str name))]
-          (add! filename row col end-col KEYWORD
-                ((:intern! kt) k [k (if auto-resolved 1 0)])))))
-
-    (doseq [{:keys [filename to name-row name-col name-end-col name-end-row]}
-            namespace-usages]
-      (when (= name-row name-end-row)
-        (add! filename name-row name-col name-end-col NS-USE
-              ((:intern! nt) to [(str to) -1]))))
-
-    (let [data {:repo (str (fs/file-name root))
-                :files (mapv (fn [i]
-                               (let [f (src-index (nth files i))]
-                                 {:p (:path f)
-                                  :d (if (:dep f) 1 0)
-                                  :s (nth sources i)
-                                  :o (drop-overlaps @(occs i))}))
-                             (range (count files)))
-                :vars @(:table vt)
-                :exts @(:table et)
-                :locals @(:table lt)
-                :nss @(:table nt)
-                :kws @(:table kt)}
+    (let [spelled? (fn [{:keys [filename row col end-col]} name]
+                     (let [line (nth (file-lines filename []) (dec row) nil)]
+                       (when (and line (<= end-col (inc (count line))))
+                         (let [text (subs line (dec col) (dec end-col))]
+                           (or (= text (str name))
+                               (str/ends-with? text (str "/" name)))))))
+          ;; A usage produced by macroexpansion is reported at the position of
+          ;; the expanding form, so its range covers text that is not the name.
+          ;; Keeping those would turn a whole call into one misleading link.
+          var-usage (fn [{:keys [to name] :as m}]
+                      (let [id (var-id [to name])
+                            o (if id
+                                (named-occurrence m VAR-USE id)
+                                (named-occurrence m EXT-USE (ext-id (str to "/" name))))]
+                        (when (and o (spelled? o name)) o)))
+          occurrences
+          (concat
+           (keep #(named-occurrence % NS-DEF (ns-id (:name %))) namespace-definitions)
+           (keep #(named-occurrence % NS-USE (ns-id (:to %))) namespace-usages)
+           (keep #(named-occurrence % VAR-DEF (var-id [(:ns %) (:name %)])) var-definitions)
+           (keep var-usage var-usages)
+           (keep #(form-occurrence % LOCAL-DEF (local-id [(:filename %) (:id %)])) locals)
+           (keep #(named-occurrence % LOCAL-USE (local-id [(:filename %) (:id %)])) local-usages)
+           (keep #(form-occurrence % KEYWORD (kw-id (keyword-name %))) keywords))
+          by-file (group-by :filename occurrences)
+          data {:repo (str (fs/file-name root))
+                :files (mapv (fn [f]
+                               (let [{:keys [path dep src]} (src-index f)]
+                                 {:p path
+                                  :d (if dep 1 0)
+                                  :s src
+                                  :o (tuples (by-file f))}))
+                             files)
+                :vars @vars
+                :exts @exts
+                :locals @locs
+                :nss @nss
+                :kws @kws}
           ;; ASCII-only output: the page carries no charset declaration of its
           ;; own. "<" is escaped as well so that a "</script>" inside a source
           ;; file cannot close the data island early.
@@ -254,8 +272,8 @@
       (spit (fs/file out-dir "index.html") html)
       (println "files" (count files)
                (str "(" (count (remove #(:dep (src-index %)) files)) " project)")
-               "vars" (count @(:table vt))
-               "locals" (count @(:table lt))
+               "vars" (count @vars)
+               "locals" (count @locs)
                "size" (format "%.1fMB" (/ (fs/size (fs/file out-dir "index.html"))
                                           1048576.0))))))
 
