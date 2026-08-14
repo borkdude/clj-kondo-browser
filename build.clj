@@ -9,9 +9,9 @@
 ;; The whole classpath is analysed, dependencies included, so a call into
 ;; cheshire or clojure.core links to that source instead of dead-ending.
 
-(require '[babashka.fs :as fs]
+(require '[babashka.deps :as deps]
+         '[babashka.fs :as fs]
          '[babashka.pods :as pods]
-         '[babashka.process :refer [shell]]
          '[cheshire.core :as json]
          '[clojure.string :as str])
 
@@ -28,10 +28,9 @@
 (def source-ext #"\.clj[cs]?$")
 
 (defn classpath []
-  (let [{:keys [out exit]} (shell {:dir (str root) :out :string :err :string
-                                   :continue true}
-                                  "clojure" "-Spath")]
-    (when-not (zero? exit)
+  ;; deps.clj ships with bb, so the clojure CLI does not have to be installed
+  (let [out (with-out-str (deps/clojure ["-Spath"] {:dir (str root)}))]
+    (when (str/blank? out)
       (binding [*out* *err*] (println "could not get the classpath from deps.edn"))
       (System/exit 1))
     ;; absolute: the pod runs from its own directory, and clj-kondo echoes the

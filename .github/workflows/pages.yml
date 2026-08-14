@@ -28,9 +28,13 @@ jobs:
           repository: ${{ env.TARGET_REPO }}
           path: target-project
 
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
       - uses: DeLaGuardo/setup-clojure@13
         with:
-          cli: latest
           bb: latest
 
       - run: bb build.clj target-project

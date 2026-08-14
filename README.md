@@ -11,10 +11,11 @@ not a usage.
 bb build.clj [project-root]
 ```
 
-Defaults to `~/dev/clj-kondo`. Needs `bb` and `clojure` on the `PATH`, and a
-`deps.edn` in the project. clj-kondo runs as a pod, so no clj-kondo binary is
-needed. Writes `out/index.html`, which needs no server: sources, analysis and
-viewer are in the one file.
+Defaults to `~/dev/clj-kondo`. Needs `bb` and a JVM, and a `deps.edn` in the
+project. The classpath comes from deps.clj, which ships with bb, and clj-kondo
+runs as a pod, so neither the clojure CLI nor a clj-kondo binary has to be
+installed. Writes `out/index.html`, which needs no server: sources, analysis
+and viewer are in the one file.
 
 The classpath comes from `clojure -Spath`, so dependencies are included. A call
 to `cheshire.core/generate-string` links into the cheshire source. Project
