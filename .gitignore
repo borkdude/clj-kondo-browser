@@ -1,0 +1,8 @@
+out/
+.kondo-cache/
+.cpcache/
+.cp-analysis.edn
+.DS_Store
+.clj-kondo/.cache/
+.lsp/
+.claude/

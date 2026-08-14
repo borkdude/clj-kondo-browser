@@ -1,0 +1,52 @@
+<title>clj-kondo Source Browser</title>
+<style>/*APP_CSS*/</style>
+
+<div class="app">
+  <header class="topbar">
+    <span class="repo"><strong id="repo-name">clj-kondo</strong>
+      <span class="sub" id="repo-sub"></span></span>
+    <span class="spacer"></span>
+    <button class="searchbtn" id="searchbtn" type="button">
+      Search files, vars, namespaces <kbd>&#8984;K</kbd>
+    </button>
+    <button class="iconbtn" id="theme" type="button">&#9680; auto</button>
+  </header>
+
+  <div class="layout with-panel" id="layout">
+    <aside class="sidebar">
+      <div class="tree-filter">
+        <input id="tree-filter" type="text" placeholder="Filter files" spellcheck="false" />
+      </div>
+      <div id="tree"></div>
+    </aside>
+
+    <main class="main">
+      <div class="filehead">
+        <div class="crumbs" id="crumbs"></div>
+        <div class="filemeta" id="filemeta"></div>
+      </div>
+      <div class="codewrap" id="codewrap"><div class="code" id="code"></div></div>
+    </main>
+
+    <aside class="panel" id="panel"></aside>
+  </div>
+</div>
+
+<div class="overlay" id="overlay">
+  <div class="palette">
+    <input id="pal-input" type="text"
+           placeholder="Jump to a file, var or namespace, or search the source text"
+           spellcheck="false" autocomplete="off" />
+    <div class="results" id="pal-results"></div>
+    <div class="hint">
+      <kbd>&uarr;</kbd> <kbd>&darr;</kbd> to move &#183; <kbd>enter</kbd> to open &#183;
+      three or more characters also searches the source text &#183;
+      every symbol is a link: click to follow it, back to return
+    </div>
+  </div>
+</div>
+
+<div class="tip" id="tip"></div>
+
+<script id="data" type="application/json">"APP_DATA"</script>
+<script>/*APP_JS*/</script>
